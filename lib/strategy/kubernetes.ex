@@ -1,5 +1,8 @@
 defmodule Cluster.Strategy.Kubernetes do
   @default_polling_interval 5_000
+  @default_watch_backoff 500
+  @max_watch_backoff 30_000
+  @stable_watch_connection 5_000
   @kubernetes_master "kubernetes.default.svc"
   @service_account_path "/var/run/secrets/kubernetes.io/serviceaccount"
 
@@ -9,6 +12,8 @@ defmodule Cluster.Strategy.Kubernetes do
 
   > This strategy requires a service account with the ability to list endpoints or pods. If you want
   > to avoid that, you could use one of the DNS-based strategies instead.
+  > When `:kubernetes_watch` is enabled, the service account also needs the `watch` verb on
+  > endpoints or pods.
   >
   > See `Cluster.Strategy.Kubernetes.DNS` and `Cluster.Strategy.Kubernetes.DNSSRV`.
   > EndpointSlice lookup needs `list` permission for `discovery.k8s.io/endpointslices` instead.
@@ -27,6 +32,7 @@ defmodule Cluster.Strategy.Kubernetes do
      - `:kubernetes_service_name`
      - `:kubernetes_ip_lookup_mode`
      - `:kubernetes_use_cached_resources`
+     - `:kubernetes_watch`
      - `:mode`
 
   ## Getting `<basename>`
@@ -236,11 +242,42 @@ defmodule Cluster.Strategy.Kubernetes do
   The default interval to sync topologies is `#{@default_polling_interval}`
   (#{div(@default_polling_interval, 1000)} seconds). You can configure it with `:polling_interval` option.
 
+  ## Watch Mode
+
+  By default this strategy polls the Kubernetes API. When `:kubernetes_watch` is set to `true` for
+  `:endpoints` or `:pods` lookup, the strategy performs an initial list request and then keeps a
+  long-lived Kubernetes `watch` stream open. Membership changes are applied as soon as the API
+  server streams the corresponding event instead of on the next poll.
+
+  Watch mode resumes from the last seen `resourceVersion`, requests bookmarks to keep that version
+  fresh, and automatically relists if the API server reports that the version has expired (HTTP
+  410). Interrupted streams reconnect with exponential backoff, reloading the service-account
+  token and TLS trust configuration for each new connection. If a node connection attempt fails,
+  watch mode retries it locally from the cached watch state without issuing another API request.
+
+  `:endpoint_slices` discovery currently polls and does not support watch mode; configuring
+  `kubernetes_watch: true` with `:endpoint_slices` logs a warning and falls back to polling.
+
+      config :libcluster,
+        topologies: [
+          erlang_nodes_in_k8s: [
+            strategy: #{__MODULE__},
+            config: [
+              mode: :ip,
+              kubernetes_node_basename: "myapp",
+              kubernetes_selector: "app=myapp",
+              kubernetes_namespace: "my_namespace",
+              kubernetes_watch: true
+            ]
+          ]
+        ]
+
   ## Membership during shutdown
 
-  Changes to discovered membership take effect on the next successful poll that observes them.
-  API/controller updates and cached responses can add delay; failed disconnections are retried
-  on subsequent polls.
+  With polling (the default), changes to discovered membership take effect on the next successful
+  poll that observes them. In watch mode, changes are applied when the corresponding watch event
+  arrives. API/controller updates and cached responses can add delay in both modes; failed
+  disconnections are retried.
 
   In `:endpoints` mode, discovery uses the API's ready `addresses` and ignores
   `notReadyAddresses`. Removal therefore depends on the controller or operator updating the
@@ -375,6 +412,26 @@ defmodule Cluster.Strategy.Kubernetes do
   alias Cluster.Strategy.Kubernetes.EndpointSlice
   alias Cluster.Strategy.Kubernetes.TLS
 
+  defmodule Watch do
+    @moduledoc false
+
+    defstruct settings: nil,
+              request_id: nil,
+              buffer: "",
+              resource_version: nil,
+              resources: %{},
+              failures: 0,
+              started_at: nil,
+              retry_token: nil,
+              retry_timer: nil,
+              retry_action: nil,
+              reconcile_token: nil,
+              reconcile_timer: nil,
+              reconcile_failures: 0
+  end
+
+  alias Cluster.Strategy.Kubernetes.Watch
+
   def start_link(args), do: GenServer.start_link(__MODULE__, args)
 
   @impl true
@@ -383,7 +440,21 @@ defmodule Cluster.Strategy.Kubernetes do
   end
 
   def init([%State{} = state]) do
-    {:ok, load(state)}
+    cond do
+      not Keyword.get(state.config, :kubernetes_watch, false) ->
+        {:ok, load(state)}
+
+      Keyword.get(state.config, :kubernetes_ip_lookup_mode, :endpoints) == :endpoint_slices ->
+        warn(
+          state.topology,
+          "kubernetes watch is not supported with :kubernetes_ip_lookup_mode :endpoint_slices; falling back to polling"
+        )
+
+        {:ok, load(state)}
+
+      true ->
+        init_watch(state)
+    end
   end
 
   @impl true
@@ -395,12 +466,93 @@ defmodule Cluster.Strategy.Kubernetes do
     {:noreply, load(state)}
   end
 
+  def handle_info({:watch_retry, token}, %{watch: %{retry_token: token}} = ws) do
+    action = ws.watch.retry_action
+    watch = %Watch{ws.watch | retry_token: nil, retry_timer: nil, retry_action: nil}
+    ws = %{ws | watch: watch}
+
+    ws =
+      case action do
+        :resync -> resync_watch(ws)
+        :reconnect -> start_watch_request(ws)
+        _ -> ws
+      end
+
+    {:noreply, ws}
+  end
+
+  def handle_info({:watch_reconcile, token}, %{watch: %{reconcile_token: token}} = ws) do
+    watch = %Watch{ws.watch | reconcile_token: nil, reconcile_timer: nil}
+    ws = %{ws | watch: watch}
+    state = sync_nodes(ws.state, nodes_from_resources(ws.watch.resources))
+    ws = %{ws | state: state}
+    {:noreply, maybe_schedule_reconcile(ws)}
+  end
+
+  def handle_info(
+        {:http, {request_id, :stream_start, _headers}},
+        %{watch: %{request_id: current}} = ws
+      )
+      when request_id == current do
+    watch = %Watch{ws.watch | started_at: now_ms()}
+    debug(ws.watch.settings.topology, "kubernetes watch stream started")
+    {:noreply, %{ws | watch: watch}}
+  end
+
+  def handle_info(
+        {:http, {request_id, :stream, data}},
+        %{watch: %{request_id: current}} = ws
+      )
+      when request_id == current do
+    {:noreply, handle_watch_chunk(to_binary(data), ws)}
+  end
+
+  def handle_info(
+        {:http, {request_id, :stream_end, _headers}},
+        %{watch: %{request_id: current}} = ws
+      )
+      when request_id == current do
+    {:noreply, handle_watch_stream_end(request_id, ws)}
+  end
+
+  def handle_info({:http, {request_id, payload}}, %{watch: %{request_id: current}} = ws)
+      when request_id == current do
+    {:noreply, handle_watch_http_failure(payload, ws)}
+  end
+
+  def handle_info({:http, _message}, ws) do
+    {:noreply, ws}
+  end
+
   def handle_info(_, state) do
     {:noreply, state}
   end
 
-  defp load(%State{topology: topology} = state) do
-    new_nodelist = MapSet.new(get_nodes(state))
+  @impl true
+  def terminate(_reason, %{watch: watch} = ws) do
+    stop_watch_request(ws)
+
+    if watch.retry_timer do
+      Process.cancel_timer(watch.retry_timer)
+    end
+
+    if watch.reconcile_timer do
+      Process.cancel_timer(watch.reconcile_timer)
+    end
+
+    :ok
+  end
+
+  def terminate(_reason, _state), do: :ok
+
+  defp load(%State{} = state) do
+    new_state = sync_nodes(state, get_nodes(state))
+    Process.send_after(self(), :load, polling_interval(new_state))
+    new_state
+  end
+
+  defp sync_nodes(%State{topology: topology} = state, nodelist) do
+    new_nodelist = MapSet.new(nodelist)
     removed = MapSet.difference(state.meta, new_nodelist)
 
     new_nodelist =
@@ -436,8 +588,6 @@ defmodule Cluster.Strategy.Kubernetes do
             MapSet.delete(acc, n)
           end)
       end
-
-    Process.send_after(self(), :load, polling_interval(state))
 
     %State{state | meta: new_nodelist}
   end
@@ -478,23 +628,7 @@ defmodule Cluster.Strategy.Kubernetes do
     service_account_path =
       Keyword.get(config, :kubernetes_service_account_path, @service_account_path)
 
-    cluster_name = Keyword.get(config, :kubernetes_cluster_name, "cluster")
-    master_name = Keyword.get(config, :kubernetes_master, @kubernetes_master)
-    cluster_domain = System.get_env("CLUSTER_DOMAIN", "#{cluster_name}.local")
-
-    master =
-      cond do
-        String.ends_with?(master_name, cluster_domain) ->
-          master_name
-
-        String.ends_with?(master_name, ".") ->
-          # The dot at the end is used to determine that the name is "final"
-          master_name
-
-        :else ->
-          master_name <> "." <> cluster_domain
-      end
-
+    master = get_master_url(config)
     url = "https://#{master}"
     peer_file = Keyword.get(config, :kubernetes_trusted_peer_cert_file)
 
@@ -612,62 +746,582 @@ defmodule Cluster.Strategy.Kubernetes do
 
   defp apply_param(params, _key, _value), do: params
 
-  defp parse_response(:endpoints, resp, namespace) do
-    case resp do
-      %{"items" => items} when is_list(items) ->
-        Enum.reduce(items, [], fn
-          %{"subsets" => subsets} = endpoint, acc when is_list(subsets) ->
-            endpoint_namespace = get_in(endpoint, ["metadata", "namespace"]) || namespace
+  defp get_master_url(config) do
+    cluster_name = Keyword.get(config, :kubernetes_cluster_name, "cluster")
+    master_name = Keyword.get(config, :kubernetes_master, @kubernetes_master)
+    cluster_domain = System.get_env("CLUSTER_DOMAIN", "#{cluster_name}.local")
 
-            addrs =
-              Enum.flat_map(subsets, fn
-                %{"addresses" => addresses} when is_list(addresses) ->
-                  Enum.map(addresses, fn %{"ip" => ip} = address ->
-                    namespace = get_in(address, ["targetRef", "namespace"]) || endpoint_namespace
-                    %{ip: ip, namespace: namespace, hostname: address["hostname"]}
-                  end)
+    cond do
+      String.ends_with?(master_name, cluster_domain) ->
+        master_name
 
-                _ ->
-                  []
+      String.ends_with?(master_name, ".") ->
+        # The dot at the end is used to determine that the name is "final"
+        master_name
+
+      :else ->
+        master_name <> "." <> cluster_domain
+    end
+  end
+
+  defp init_watch(%State{} = state) do
+    case build_watch_settings(state) do
+      {:ok, settings} ->
+        ws = %{state: state, watch: %Watch{settings: settings}}
+        ws = resync_watch(ws)
+        {:ok, ws}
+
+      {:error, :not_configured} ->
+        {:ok, %{state: state, watch: %Watch{}}}
+    end
+  end
+
+  defp build_watch_settings(%State{topology: topology, config: config}) do
+    service_account_path =
+      Keyword.get(config, :kubernetes_service_account_path, @service_account_path)
+
+    app_name = Keyword.get(config, :kubernetes_node_basename)
+    selector = Keyword.get(config, :kubernetes_selector)
+
+    cond do
+      app_name == nil ->
+        warn(
+          topology,
+          "kubernetes strategy is selected, but :kubernetes_node_basename is not configured!"
+        )
+
+        {:error, :not_configured}
+
+      selector == nil ->
+        warn(
+          topology,
+          "kubernetes strategy is selected, but :kubernetes_selector is not configured!"
+        )
+
+        {:error, :not_configured}
+
+      true ->
+        {:ok,
+         %{
+           topology: topology,
+           config: config,
+           service_account_path: service_account_path,
+           namespace:
+             get_namespace(service_account_path, Keyword.get(config, :kubernetes_namespace)),
+           selector: selector,
+           ip_lookup_mode: Keyword.get(config, :kubernetes_ip_lookup_mode, :endpoints),
+           use_cache: Keyword.get(config, :kubernetes_use_cached_resources, false),
+           master: get_master_url(config)
+         }}
+    end
+  end
+
+  defp resync_watch(%{state: state, watch: watch} = ws) do
+    case list_watch_resources(watch) do
+      {:ok, result} ->
+        state = sync_nodes(state, result.nodes)
+
+        watch = %Watch{
+          watch
+          | resource_version: result.resource_version,
+            resources: result.resources,
+            buffer: "",
+            failures: 0,
+            started_at: nil
+        }
+
+        ws = %{ws | state: state, watch: watch}
+        ws = maybe_schedule_reconcile(ws)
+        start_watch_request(ws)
+
+      {:error, _reason} ->
+        failures = watch.failures + 1
+        ws = %{ws | watch: %Watch{watch | failures: failures}}
+        schedule_watch_retry(ws, watch_backoff(failures), :resync)
+    end
+  end
+
+  defp start_watch_request(%{watch: watch} = ws) do
+    settings = watch.settings
+    token = get_token(settings.service_account_path)
+
+    query_params =
+      []
+      |> apply_param(:watch, true)
+      |> apply_param(:allowWatchBookmarks, true)
+      |> apply_param(:labelSelector, settings.selector)
+      |> apply_param(:resourceVersion, watch.resource_version)
+      |> URI.encode_query(:rfc3986)
+
+    path = resource_path(settings.ip_lookup_mode, settings.namespace)
+    url = "https://#{settings.master}/#{path}?#{query_params}"
+    headers = [{~c"authorization", ~c"Bearer #{token}"}]
+
+    case watch_tls_options(settings, :infinity) do
+      {:ok, http_options, request_options} ->
+        request_options = Keyword.merge(request_options, stream: :self, sync: false)
+
+        case :httpc.request(
+               :get,
+               {String.to_charlist(url), headers},
+               http_options,
+               request_options
+             ) do
+          {:ok, request_id} ->
+            debug(
+              settings.topology,
+              "starting kubernetes watch (resourceVersion=#{inspect(watch.resource_version)})"
+            )
+
+            watch = %Watch{watch | request_id: request_id, buffer: "", started_at: nil}
+            %{ws | watch: watch}
+
+          {:error, reason} ->
+            error(settings.topology, "failed to start kubernetes watch: #{inspect(reason)}")
+            schedule_watch_reconnect(ws, "failed to start kubernetes watch: #{inspect(reason)}")
+        end
+
+      {:error, reason} ->
+        error(settings.topology, "cannot configure kubernetes TLS trust: #{inspect(reason)}")
+        schedule_watch_reconnect(ws, "cannot configure kubernetes TLS trust: #{inspect(reason)}")
+    end
+  end
+
+  defp schedule_watch_reconnect(%{watch: watch} = ws, _message) do
+    failures = watch.failures + 1
+    watch = %Watch{watch | request_id: nil, buffer: "", started_at: nil, failures: failures}
+    ws = %{ws | watch: watch}
+    schedule_watch_retry(ws, watch_backoff(failures), :reconnect)
+  end
+
+  defp watch_tls_options(settings, timeout) do
+    peer_file = Keyword.get(settings.config, :kubernetes_trusted_peer_cert_file)
+    url = "https://#{settings.master}"
+
+    case TLS.options(settings.service_account_path, peer_file, url) do
+      {:ok, http_options, request_options} ->
+        http_options =
+          if timeout == :infinity do
+            http_options
+            |> Keyword.put(:timeout, :infinity)
+            |> Keyword.put_new(:connect_timeout, 5_000)
+          else
+            http_options
+          end
+
+        {:ok, http_options, request_options}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp maybe_schedule_reconcile(%{state: state, watch: watch} = ws) do
+    desired = nodes_from_resources(watch.resources)
+
+    if desired == state.meta do
+      if watch.reconcile_timer do
+        Process.cancel_timer(watch.reconcile_timer)
+      end
+
+      watch = %Watch{
+        watch
+        | reconcile_token: nil,
+          reconcile_timer: nil,
+          reconcile_failures: 0
+      }
+
+      %{ws | watch: watch}
+    else
+      failures = min(watch.reconcile_failures + 1, 10)
+      delay = watch_backoff(failures)
+      token = make_ref()
+      timer = Process.send_after(self(), {:watch_reconcile, token}, delay)
+
+      watch = %Watch{
+        watch
+        | reconcile_token: token,
+          reconcile_timer: timer,
+          reconcile_failures: failures
+      }
+
+      %{ws | watch: watch}
+    end
+  end
+
+  defp schedule_watch_retry(%{watch: watch} = ws, delay, action) do
+    if watch.retry_timer do
+      Process.cancel_timer(watch.retry_timer)
+    end
+
+    token = make_ref()
+    timer = Process.send_after(self(), {:watch_retry, token}, delay)
+    watch = %Watch{watch | retry_token: token, retry_timer: timer, retry_action: action}
+    %{ws | watch: watch}
+  end
+
+  defp stop_watch_request(%{watch: %Watch{request_id: nil} = watch} = ws) do
+    %{ws | watch: %Watch{watch | buffer: "", started_at: nil}}
+  end
+
+  defp stop_watch_request(%{watch: %Watch{request_id: request_id} = watch} = ws) do
+    _ = :httpc.cancel_request(request_id)
+    %{ws | watch: %Watch{watch | request_id: nil, buffer: "", started_at: nil}}
+  end
+
+  defp handle_watch_chunk(data, ws) do
+    buffer = ws.watch.buffer <> data
+    ws = %{ws | watch: %Watch{ws.watch | buffer: buffer}}
+    process_watch_buffer(ws)
+  end
+
+  defp handle_watch_stream_end(request_id, ws) do
+    ws = flush_watch_buffer(ws)
+
+    if ws.watch.request_id == request_id do
+      watch = ws.watch
+      now = now_ms()
+
+      stable =
+        is_integer(watch.started_at) and
+          now - watch.started_at >= @stable_watch_connection
+
+      failures = if stable, do: 0, else: watch.failures + 1
+      watch = %Watch{watch | request_id: nil, buffer: "", started_at: nil, failures: failures}
+      ws = %{ws | watch: watch}
+      debug(watch.settings.topology, "kubernetes watch stream ended, reconnecting")
+      delay = if failures == 0, do: 100, else: watch_backoff(failures)
+      schedule_watch_retry(ws, delay, :reconnect)
+    else
+      ws
+    end
+  end
+
+  defp handle_watch_http_failure({:error, reason}, ws) do
+    settings = ws.watch.settings
+    error(settings.topology, "kubernetes watch failed: #{inspect(reason)}")
+    schedule_watch_reconnect(ws, "kubernetes watch failed: #{inspect(reason)}")
+  end
+
+  defp handle_watch_http_failure({{_version, code, _reason}, _headers, body}, ws) do
+    settings = ws.watch.settings
+    watch = %Watch{ws.watch | request_id: nil, buffer: "", started_at: nil}
+    ws = %{ws | watch: watch}
+
+    if code == 410 do
+      warn(settings.topology, "kubernetes watch resourceVersion expired (410), relisting")
+
+      ws = %{ws | watch: %Watch{watch | failures: 0}}
+      schedule_watch_retry(ws, 100, :resync)
+    else
+      warn(
+        settings.topology,
+        "kubernetes watch request failed (#{code}): #{status_message(body)}"
+      )
+
+      failures = watch.failures + 1
+      ws = %{ws | watch: %Watch{watch | failures: failures}}
+      schedule_watch_retry(ws, watch_backoff(failures), :reconnect)
+    end
+  end
+
+  defp handle_watch_http_failure(payload, ws) do
+    debug(
+      ws.watch.settings.topology,
+      "ignoring kubernetes watch response: #{inspect(payload)}"
+    )
+
+    ws
+  end
+
+  defp process_watch_buffer(ws) do
+    {lines, rest} = split_watch_lines(ws.watch.buffer)
+    ws = %{ws | watch: %Watch{ws.watch | buffer: rest}}
+
+    Enum.reduce_while(lines, ws, fn line, ws ->
+      case process_watch_line(line, ws) do
+        {:ok, ws} -> {:cont, ws}
+        {:error, ws} -> {:halt, %{ws | watch: %Watch{ws.watch | buffer: ""}}}
+      end
+    end)
+  end
+
+  defp split_watch_lines(buffer) do
+    parts = String.split(buffer, "\n")
+
+    case List.last(parts) do
+      "" -> {Enum.drop(parts, -1), ""}
+      last -> {Enum.drop(parts, -1), last}
+    end
+  end
+
+  defp flush_watch_buffer(ws) do
+    line = String.trim(ws.watch.buffer)
+    ws = %{ws | watch: %Watch{ws.watch | buffer: ""}}
+
+    case line do
+      "" ->
+        ws
+
+      line ->
+        case process_watch_line(line, ws) do
+          {:ok, ws} -> ws
+          {:error, ws} -> ws
+        end
+    end
+  end
+
+  defp process_watch_line(line, ws) do
+    line = String.trim(line)
+
+    if line == "" do
+      {:ok, ws}
+    else
+      case Jason.decode(line) do
+        {:ok, %{"type" => "ERROR", "object" => object}} ->
+          handle_watch_error_event(object, ws)
+
+        {:ok, %{"type" => type, "object" => object}} ->
+          {:ok, handle_watch_event(type, object, ws)}
+
+        {:ok, other} ->
+          debug(
+            ws.watch.settings.topology,
+            "ignoring malformed kubernetes watch event: #{inspect(other)}"
+          )
+
+          {:ok, ws}
+
+        {:error, reason} ->
+          warn(
+            ws.watch.settings.topology,
+            "failed to decode kubernetes watch event: #{inspect(reason)}"
+          )
+
+          {:ok, ws}
+      end
+    end
+  end
+
+  defp handle_watch_event(type, object, %{state: state, watch: watch} = ws)
+       when type in ["ADDED", "MODIFIED", "DELETED"] do
+    settings = watch.settings
+    resource_version = event_resource_version(object, watch.resource_version)
+    key = resource_key(object)
+
+    resources =
+      case type do
+        "DELETED" ->
+          Map.delete(watch.resources, key)
+
+        _ ->
+          Map.put(watch.resources, key, nodes_from_resource(settings, object))
+      end
+
+    state = sync_nodes(state, nodes_from_resources(resources))
+    watch = %Watch{watch | resources: resources, resource_version: resource_version, failures: 0}
+    maybe_schedule_reconcile(%{ws | state: state, watch: watch})
+  end
+
+  defp handle_watch_event("BOOKMARK", object, %{watch: watch} = ws) do
+    resource_version = event_resource_version(object, watch.resource_version)
+    %{ws | watch: %Watch{watch | resource_version: resource_version}}
+  end
+
+  defp handle_watch_event(type, _object, %{watch: watch} = ws) do
+    debug(watch.settings.topology, "ignoring kubernetes watch event type #{inspect(type)}")
+    ws
+  end
+
+  defp handle_watch_error_event(object, %{watch: watch} = ws) do
+    settings = watch.settings
+    code = object["code"]
+    message = object["message"] || inspect(object)
+    error(settings.topology, "kubernetes watch error (#{inspect(code)}): #{message}")
+
+    ws = stop_watch_request(ws)
+    watch = ws.watch
+
+    if code == 410 do
+      ws = %{ws | watch: %Watch{watch | failures: 0}}
+      ws = schedule_watch_retry(ws, 100, :resync)
+      {:error, ws}
+    else
+      failures = watch.failures + 1
+      ws = %{ws | watch: %Watch{watch | failures: failures}}
+      ws = schedule_watch_retry(ws, watch_backoff(failures), :reconnect)
+      {:error, ws}
+    end
+  end
+
+  defp event_resource_version(object, fallback) do
+    case get_in(object, ["metadata", "resourceVersion"]) do
+      rv when is_binary(rv) and rv != "" -> rv
+      _ -> fallback
+    end
+  end
+
+  defp resource_key(object) do
+    metadata = object["metadata"] || %{}
+
+    case metadata["uid"] do
+      uid when is_binary(uid) and uid != "" -> uid
+      _ -> {metadata["namespace"], metadata["name"]}
+    end
+  end
+
+  defp nodes_from_resource(settings, resource) do
+    settings.ip_lookup_mode
+    |> parse_resource(resource, settings.namespace)
+    |> format_nodes(settings.config)
+  end
+
+  defp nodes_from_resources(resources) do
+    resources
+    |> Map.values()
+    |> Enum.flat_map(& &1)
+    |> MapSet.new()
+  end
+
+  defp list_watch_resources(%Watch{settings: settings}) do
+    token = get_token(settings.service_account_path)
+    resource_version = if settings.use_cache, do: 0, else: nil
+
+    query_params =
+      []
+      |> apply_param(:labelSelector, settings.selector)
+      |> apply_param(:resourceVersion, resource_version)
+      |> URI.encode_query(:rfc3986)
+
+    path = resource_path(settings.ip_lookup_mode, settings.namespace)
+    url = "https://#{settings.master}/#{path}?#{query_params}"
+    headers = [{~c"authorization", ~c"Bearer #{token}"}]
+
+    case watch_tls_options(settings, 15_000) do
+      {:ok, http_options, request_options} ->
+        case :httpc.request(
+               :get,
+               {String.to_charlist(url), headers},
+               http_options,
+               request_options
+             ) do
+          {:ok, {{_version, 200, _status}, _headers, body}} ->
+            response = Jason.decode!(to_binary(body))
+            resource_version = get_in(response, ["metadata", "resourceVersion"])
+
+            items =
+              case response do
+                %{"items" => items} when is_list(items) -> items
+                _ -> []
+              end
+
+            resources =
+              Enum.reduce(items, %{}, fn item, acc ->
+                Map.put(acc, resource_key(item), nodes_from_resource(settings, item))
               end)
 
-            acc ++ addrs
+            {:ok,
+             %{
+               resource_version: resource_version,
+               resources: resources,
+               nodes: nodes_from_resources(resources)
+             }}
 
-          _, acc ->
-            acc
-        end)
+          {:ok, {{_version, 403, _status}, _headers, body}} ->
+            message = status_message(body)
+            warn(settings.topology, "cannot query kubernetes (unauthorized): #{message}")
+            {:error, {:unauthorized, message}}
 
-      _ ->
-        []
+          {:ok, {{_version, code, status}, _headers, body}} ->
+            warn(
+              settings.topology,
+              "cannot query kubernetes (#{code} #{status}): #{inspect(body)}"
+            )
+
+            {:error, {:http_error, code}}
+
+          {:error, reason} ->
+            error(settings.topology, "request to kubernetes failed!: #{inspect(reason)}")
+            {:error, {:request_failed, reason}}
+        end
+
+      {:error, reason} ->
+        error(settings.topology, "cannot configure kubernetes TLS trust: #{inspect(reason)}")
+        {:error, {:tls, reason}}
     end
   end
 
-  defp parse_response(:pods, resp, _namespace) do
+  defp resource_path(:endpoints, namespace), do: "api/v1/namespaces/#{namespace}/endpoints"
+  defp resource_path(:pods, namespace), do: "api/v1/namespaces/#{namespace}/pods"
+
+  defp status_message(body) do
+    case Jason.decode(to_binary(body)) do
+      {:ok, %{"message" => message}} -> message
+      {:ok, other} -> inspect(other)
+      {:error, _} -> inspect(body)
+    end
+  end
+
+  defp to_binary(data) when is_binary(data), do: data
+  defp to_binary(data), do: IO.iodata_to_binary(data)
+
+  defp watch_backoff(failures) when failures <= 0, do: 0
+
+  defp watch_backoff(failures) do
+    exponent = min(failures - 1, 10)
+    min(@default_watch_backoff * Integer.pow(2, exponent), @max_watch_backoff)
+  end
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
+
+  defp parse_response(mode, resp, namespace) do
     case resp do
       %{"items" => items} when is_list(items) ->
-        Enum.flat_map(items, fn
-          %{"metadata" => %{"deletionTimestamp" => timestamp}} when not is_nil(timestamp) ->
-            []
-
-          %{"status" => %{"phase" => phase}} when phase in ["Succeeded", "Failed"] ->
-            []
-
-          %{
-            "status" => %{"podIP" => ip},
-            "metadata" => %{"namespace" => ns},
-            "spec" => pod_spec
-          }
-          when is_binary(ip) and ip != "" ->
-            [%{ip: ip, namespace: ns, hostname: pod_spec["hostname"]}]
-
-          _ ->
-            []
-        end)
+        Enum.flat_map(items, &parse_resource(mode, &1, namespace))
 
       _ ->
         []
     end
   end
+
+  defp parse_resource(:endpoints, %{"subsets" => subsets} = endpoint, namespace)
+       when is_list(subsets) do
+    endpoint_namespace = get_in(endpoint, ["metadata", "namespace"]) || namespace
+
+    Enum.flat_map(subsets, fn
+      %{"addresses" => addresses} when is_list(addresses) ->
+        Enum.map(addresses, fn %{"ip" => ip} = address ->
+          namespace = get_in(address, ["targetRef", "namespace"]) || endpoint_namespace
+          %{ip: ip, namespace: namespace, hostname: address["hostname"]}
+        end)
+
+      _ ->
+        []
+    end)
+  end
+
+  defp parse_resource(:pods, pod, _namespace) do
+    case pod do
+      %{"metadata" => %{"deletionTimestamp" => timestamp}} when not is_nil(timestamp) ->
+        []
+
+      %{"status" => %{"phase" => phase}} when phase in ["Succeeded", "Failed"] ->
+        []
+
+      %{
+        "status" => %{"podIP" => ip},
+        "metadata" => %{"namespace" => ns},
+        "spec" => pod_spec
+      }
+      when is_binary(ip) and ip != "" ->
+        [%{ip: ip, namespace: ns, hostname: pod_spec["hostname"]}]
+
+      _ ->
+        []
+    end
+  end
+
+  defp parse_resource(_mode, _resource, _namespace), do: []
 
   defp format_nodes(nodes, config) do
     mode = Keyword.get(config, :mode, :ip)
