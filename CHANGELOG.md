@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add opt-in Kubernetes watch mode (`kubernetes_watch: true`) for `:endpoints` and `:pods`
+  lookup. It performs one initial list, then applies watch events using long-lived streams with
+  bookmark tracking, `resourceVersion` resume, HTTP 410 relisting, reconnect backoff, per-request
+  token/TLS reload, and local retries of failed node connections without extra API calls.
+  `:endpoint_slices` continues to poll and falls back with a warning when watch is configured.
 - **Security:** Gossip no longer passes received datagrams to `:erlang.binary_to_term/1,2`.
   Anyone able to reach the gossip port could send a term naming thousands of new atoms per
   datagram and exhaust the atom table, aborting the VM; with a `secret`, the same was possible
